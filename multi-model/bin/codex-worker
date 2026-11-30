@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# codex-worker —— 把一个“接口已定死”的独立模块交给 Codex 在指定工作树里写；或让它只读审查一批改动。
+# 用法：
+#   codex-worker <工作树> "任务"                       # 写：只能写工作树内文件
+#   codex-worker --resume <会话ID> <工作树> "追加"
+#   codex-worker --review <目录> "审查范围"            # 审：只读，任何目录都行，不改文件
+# 约定：写模式不联网、不装依赖、不提交、不推送（这些由总调度做）。
+# 输出：最终汇报写入 $CODEX_RUNS/<时间>.md；stdout 打印：会话ID、汇报路径、diff 统计。
+# 旗标以 Codex 官方文档为准（codex exec / codex exec resume），升级后请重新核对。
+set -euo pipefail
+
+review=""; resume=""
+if [[ "${1:-}" == "--review" ]]; then review=1; shift; fi
+if [[ "${1:-}" == "--resume" ]]; then resume="${2:?缺少会话ID}"; shift 2; fi
+if [[ $# -lt 2 ]]; then
+  echo "用法: codex-worker [--review | --resume <会话ID>] <工作树> \"任务\"" >&2; exit 64
+fi
+# 写：手册原文写死 Astra xhigh。审：原文说 Sol 性价比最高、默认 high，碰钱和权限的改动再用 CODEX_EFFORT=xhigh。
+if [[ -n "$review" ]]; then
+  CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-sol}"; CODEX_EFFORT="${CODEX_EFFORT:-high}"; sandbox="read-only"
+else
+  CODEX_MODEL="${CODEX_MODEL:-gpt-6.2-astra}"; CODEX_EFFORT="${CODEX_EFFORT:-xhigh}"; sandbox="workspace-write"
+fi
+CODEX_RUNS="${CODEX_RUNS:-$HOME/.agent-runs/codex}"
+
+wt="$(cd -- "$1" && pwd)"; task="$2"
+command -v codex >/dev/null || { echo "找不到 codex CLI" >&2; exit 69; }
+if [[ -z "$review" ]]; then
+  # 写模式只接受 git 工作树，且不能是主检出（防止直接改主分支）
+  git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "$wt 不是 git 工作树" >&2; exit 65; }
+  gd="$(cd "$wt" && cd "$(git rev-parse --git-dir)" && pwd)"
+  gc="$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd)"
+  if [[ "$gd" == "$gc" ]]; then
+    echo "请先用 git worktree add 建独立工作树再派活（拒绝在主检出里写）" >&2; exit 65
+  fi
+fi
+
+if [[ -n "$review" ]]; then
+  read -r -d '' rules <<'TXT' || true
+你是代码审查员，只读，不改任何文件。分级规则（严格执行）：
+- 挡合并的问题只限五类，并且必须写清怎么发生（触发条件 + 后果），写不出来就不算：算错钱、丢数据、越权、发错消息、让发布出事故。
+- 其他一律是建议，包括风格、命名、要好几件事凑巧同时发生才会出现的极端情况。
+- 每条写仓库相对路径和行号；不确定的不要报。
+最终汇报：第一行只写“能合并”或“有挡合并的问题”；然后列挡合并的问题（位置、怎么发生、建议修法）；最后列建议。
+TXT
+else
+  read -r -d '' rules <<'TXT' || true
+你是执行者，只做下面这一件事。硬性规则：
+- 只改本工作树内、任务写明归你的文件；任务没提到的文件不碰。
+- 不安装依赖、不联网、不 git commit / push、不改 CI 和密钥文件。
+- 做完必须自己跑任务里写的验收命令；跑不了的写“未测量”，不要编数字。
+- 同一个问题连续卡住两次，停下来，把卡点写进汇报。
+最终汇报（不超过 15 行）：改了哪些文件；跑了哪些命令及最后 10 行输出；没验证的项；需要总调度决定的事。
+TXT
+fi
+
+ts="$(date +%Y%m%d-%H%M%S)-$$"; mkdir -p "$CODEX_RUNS"
+out="$CODEX_RUNS/$ts${review:+-review}.md"; log="$CODEX_RUNS/$ts${review:+-review}.jsonl"
+common=(-C "$wt" --sandbox "$sandbox" -o "$out" --json --skip-git-repo-check)
+[[ -n "$CODEX_MODEL" ]] && common+=(-m "$CODEX_MODEL")
+common+=(-c "model_reasoning_effort=\"$CODEX_EFFORT\"")
+
+if [[ -z "$resume" ]]; then
+  codex exec "${common[@]}" "$rules"$'\n\n'"## 任务"$'\n'"$task" </dev/null >"$log"   # 关掉 stdin，后台跑时不会卡在等输入
+  sid="$(grep -m1 '"thread.started"' "$log" | sed -E 's/.*"thread_id":"([^"]+)".*/\1/' || true)"   # 取不到会话号不算失败
+else
+  # 追加时沿用同一套沙箱、模型和档位（选项要放在 resume 之前）
+  codex exec "${common[@]}" resume "$resume" "$task" </dev/null >"$log"
+  sid="$resume"
+fi
+
+echo "session: ${sid:-未知}"
+echo "report: $out"
+if [[ -z "$review" ]]; then
+  echo "diff:"; git -C "$wt" add -N . >/dev/null 2>&1 || true; git --no-pager -C "$wt" diff --stat || true
+fi
