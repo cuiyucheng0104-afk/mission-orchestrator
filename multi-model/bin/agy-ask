@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# agy-ask —— 让 Gemini（Antigravity CLI）以“只读顾问”身份回答一个问题。
+# 用法：
+#   agy-ask <目录> "任务"          # 方案模式：独立出一份方案
+#   agy-ask --copy <目录> "任务"   # 文案/交互顾问模式
+# 输出：回答写入 $AGY_RUNS/<时间>-<模式>.md，并把文件路径打印到 stdout（stderr 打诊断）。
+# 依赖：agy（Antigravity CLI，需先交互式 `agy` 登录一次）、jq、tar。
+# 注意：agy 的旗标以 https://antigravity.google/docs/cli/headless/ 为准，升级后请重新核对。
+set -euo pipefail
+
+# 本机 `agy models` 的模型名自带档位（gemini-4-neon-high），所以档位跟着模型名走，不再单传 --effort。
+AGY_EFFORT="${AGY_EFFORT:-}"          # 一般留空；模型名不带档位时才用 low|medium|high|xhigh
+AGY_RUNS="${AGY_RUNS:-$HOME/.agent-runs/agy}"
+
+mode="plan"
+case "${1:-}" in --copy) mode="copy"; shift;; --swarm) mode="swarm"; shift;; esac
+if [[ $# -lt 2 ]]; then
+  echo "用法: agy-ask [--copy | --swarm] <目录> \"任务\"" >&2; exit 64
+fi
+# --swarm：Gemini 自己拆成几条线并行看，再由验证者逐条核对路径和行号。额度约是单人的 4 到 5 倍，只在整库审查时用。
+if [[ "$mode" == "swarm" ]]; then
+  AGY_MODEL="${AGY_MODEL:-gemini-pro-orchestrator-neon}"; AGY_TIMEOUT="${AGY_TIMEOUT:-60m}"
+else
+  AGY_MODEL="${AGY_MODEL:-gemini-4-neon-high}"; AGY_TIMEOUT="${AGY_TIMEOUT:-20m}"
+fi
+src="$(cd -- "$1" && pwd)"; task="$2"
+command -v agy >/dev/null || { echo "找不到 agy，请先安装 Antigravity CLI" >&2; exit 69; }
+command -v jq  >/dev/null || { echo "需要 jq" >&2; exit 69; }
+
+# 1) 只读快照：把目录复制到临时位置并去掉写权限，Gemini 只能看快照，碰不到原目录。
+# shortcut: agy 的 --sandbox 放行 /tmp 与 /private/tmp 下的写入（本机实测），原目录在那里时拦不住；仓库放在家目录下即可。
+snap="$(mktemp -d "${TMPDIR:-/tmp}/agy-ask.XXXXXX")"
+trap 'chmod -R u+w "$snap" 2>/dev/null; rm -rf "$snap"' EXIT
+ex=(--exclude node_modules --exclude '.env*' --exclude '*.pem' --exclude '*.key' --exclude .venv --exclude dist --exclude build)
+if git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  # 是 git 仓库就只复制没被忽略的文件：真实项目里被忽略的产出和素材动辄几个 G。
+  git -C "$src" ls-files -co --exclude-standard -z \
+    | while IFS= read -r -d '' f; do [[ -e "$src/$f" || -L "$src/$f" ]] && printf '%s\0' "$f"; done \
+    | tar -C "$src" "${ex[@]}" --null -T - -cf - | tar -C "$snap" -xf -
+else
+  tar -C "$src" "${ex[@]}" -cf - . | tar -C "$snap" -xf -
+fi
+chmod -R a-w "$snap"
+
+# 2) 统一的回答规范（两种模式共用的前言 + 各自的要求）
+read -r -d '' common <<'TXT' || true
+你是一名只读顾问。规则：
+- 不修改、不创建、不删除任何文件；不运行会改变状态的命令（安装、提交、推送、联网写操作）。
+- 只能读文件、搜索代码。每条判断写明依据：仓库相对路径 + 行号；没有依据的标“推测”。
+- 用中文，先给结论，再给理由；不超过 60 行；不确定就直说不确定。
+TXT
+if [[ "$mode" == "plan" ]]; then
+  read -r -d '' spec <<'TXT' || true
+任务类型：独立出一份方案（另一位同事也在独立出方案，你看不到他的，也不要猜）。
+输出结构：1. 结论（一句话）2. 方案要点 3. 关键取舍与理由 4. 风险与未知（标“推测”）5. 需要负责人拍板的问题
+TXT
+elif [[ "$mode" == "swarm" ]]; then
+  read -r -d '' spec <<'TXT' || true
+任务类型：多人只读审查。把任务拆成 2 到 4 条互不重叠的线，每条线一名只读成员，各自汇报发现（路径 + 行号）。
+另设一名验证者：逐条打开每个被引用的路径和行号核对，对不上的打回给对应成员改正，全部核对通过才算完。
+最后由协调者出一份按重要程度排序的汇总，写明哪些发现被验证者打回过、改成了什么。
+TXT
+else
+  read -r -d '' spec <<'TXT' || true
+任务类型：界面文案与交互顾问。读者是不懂技术的普通用户。
+对每一处给出：原文 → 建议 → 一句理由。只说人话，不加解释性废话，不做功能承诺；拿不准的专业表述标“需核实”。
+TXT
+fi
+
+ts="$(date +%Y%m%d-%H%M%S)-$$"; mkdir -p "$AGY_RUNS"
+out="$AGY_RUNS/$ts-$mode.md"; raw="$AGY_RUNS/$ts-$mode.json"
+prompt="$common"$'\n\n'"$spec"$'\n\n'"## 任务（负责人原话与必要背景）"$'\n'"$task"
+[[ "$mode" == "swarm" ]] && prompt="/swarm $prompt"   # 斜杠命令必须在最开头才会被识别
+args=(-p "$prompt"
+      --output-format json --print-timeout "$AGY_TIMEOUT" --sandbox --new-project
+      --settings '{"permissions":{"allow":["command(*)"]}}')
+# --settings 只对本次有效：原生 agy 1.5.5 无头模式默认拒绝一切命令（连 ls 都不行），回答会是空的。
+# 放行的命令仍在 --sandbox 里跑，越界写入照样被拒（本机实测）；改文件的工具没有放行。
+# --new-project 必须带：不带时 agy 会挂到上次打开的项目上，读到快照以外的目录（2026-11-30 本机实测）。
+[[ -n "$AGY_MODEL"  ]] && args+=(--model "$AGY_MODEL")
+[[ -n "$AGY_EFFORT" ]] && args+=(--effort "$AGY_EFFORT")
+# 刻意不加 --dangerously-skip-permissions：无人值守时需要审批的动作会被软拒绝。
+
+# 关掉 stdin：放后台跑时不会卡在等输入。|| true：agy 非零退出时也走到下面，把它自己报的原因打出来。
+( cd "$snap" && agy "${args[@]}" ) >"$raw" </dev/null || true
+status="$(jq -r '.status // empty' "$raw" 2>/dev/null || true)"
+if [[ "$status" != "SUCCESS" ]]; then
+  echo "agy 运行失败: $(jq -r '.error // "未知错误"' "$raw" 2>/dev/null || head -c 300 "$raw")" >&2; exit 1
+fi
+if [[ -z "$(jq -r '.response // "" | gsub("\\s";"")' "$raw")" ]]; then
+  echo "agy 没有产出回答（多半是有动作被拒绝）: $(jq -c '.denied_actions // []' "$raw")" >&2; exit 1
+fi
+{ echo "<!-- agy-ask mode=$mode src=$src conversation=$(jq -r .conversation_id "$raw") -->"
+  jq -r '.response' "$raw"; } >"$out"
+echo "$out"

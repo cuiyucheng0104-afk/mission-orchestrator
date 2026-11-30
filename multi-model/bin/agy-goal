@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# agy-goal —— 把一份现成的提示词交给 Gemini（原生 agy）在独立工作树里执行，可以改文件和提交。
+# 用法：
+#   agy-goal <工作树> <提示词文件> ["补充说明"]
+#   agy-goal --resume <会话ID> <工作树> "接着做的指令"
+# 约定：只接受 git worktree add 建的独立工作树；改动留在工作树的分支上，合并由总调度读完改动、跑完测试后做。
+# 输出：最终汇报写入 $AGY_RUNS/<时间>-goal.md；stdout 打印：会话ID、汇报路径、提交记录和未提交改动统计。
+set -euo pipefail
+
+AGY_MODEL="${AGY_MODEL:-gemini-4-neon-high}"
+AGY_TIMEOUT="${AGY_TIMEOUT:-0}"        # 0 = 一直等到这一轮做完
+AGY_RUNS="${AGY_RUNS:-$HOME/.agent-runs/agy}"
+
+resume=""
+if [[ "${1:-}" == "--resume" ]]; then resume="${2:?缺少会话ID}"; shift 2; fi
+if [[ $# -lt 2 ]]; then
+  echo "用法: agy-goal [--resume <会话ID>] <工作树> <提示词文件|指令> [\"补充说明\"]" >&2; exit 64
+fi
+wt="$(cd -- "$1" && pwd)"
+command -v agy >/dev/null || { echo "找不到 agy" >&2; exit 69; }
+command -v jq  >/dev/null || { echo "需要 jq" >&2; exit 69; }
+git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "$wt 不是 git 工作树" >&2; exit 65; }
+gd="$(cd "$wt" && cd "$(git rev-parse --git-dir)" && pwd)"
+gc="$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd)"
+if [[ "$gd" == "$gc" ]]; then
+  echo "请先用 git worktree add 建独立工作树再交给 Gemini（拒绝在主检出里写）" >&2; exit 65
+fi
+
+if [[ -n "$resume" ]]; then prompt="$2"
+else
+  [[ -f "$2" ]] || { echo "找不到提示词文件: $2" >&2; exit 66; }
+  prompt="$(cat "$2")"; [[ -n "${3:-}" ]] && prompt+=$'\n\n'"补充说明："$'\n'"$3"
+fi
+
+ts="$(date +%Y%m%d-%H%M%S)-$$"; mkdir -p "$AGY_RUNS"
+out="$AGY_RUNS/$ts-goal.md"; raw="$AGY_RUNS/$ts-goal.json"
+# --add-dir 主仓库的 .git：工作树的提交记录存在那里，不加的话沙箱里连 git status 都跑不了（本机实测）。
+# shortcut: 这等于让 Gemini 能写主仓库的 .git（别的分支和引用），主检出的文件它碰不到；要更严就改成不让它提交、由总调度提交。
+args=(-p "$prompt" --output-format json --print-timeout "$AGY_TIMEOUT" --sandbox --add-dir "$gc"
+      --mode accept-edits --settings '{"permissions":{"allow":["command(*)"]}}' --model "$AGY_MODEL")
+if [[ -n "$resume" ]]; then args+=(--conversation "$resume"); else args+=(--new-project); fi
+
+# Gemini 能写主仓库的 .git，改了里面的配置或钩子，之后在沙箱外跑 git 就会执行它塞进去的命令。
+# 所以跑之前给配置和钩子记个指纹，跑完先比对，变了就报警并且不再碰 git。
+fp(){ { cat "$gc/config" "$gd/config.worktree" "$gc/info/attributes" 2>/dev/null; find "$gc/hooks" -type f -exec shasum {} + 2>/dev/null | sort; } | shasum | cut -c1-40; }
+before="$(fp)"
+( cd "$wt" && agy "${args[@]}" ) >"$raw" </dev/null || true
+if [[ "$(fp)" != "$before" ]]; then
+  echo "警告：Gemini 改动了仓库的 git 配置或钩子（$gc 下的 config、hooks 或 info）。先人工查看并还原，再在这个仓库里跑任何 git 命令。" >&2; exit 3
+fi
+status="$(jq -r '.status // empty' "$raw" 2>/dev/null || true)"
+if [[ "$status" != "SUCCESS" ]]; then
+  echo "agy 运行失败: $(jq -r '.error // "未知错误"' "$raw" 2>/dev/null || head -c 300 "$raw")" >&2; exit 1
+fi
+sid="$(jq -r '.conversation_id' "$raw")"
+{ echo "<!-- agy-goal wt=$wt conversation=$sid denied=$(jq -c '.denied_actions // []' "$raw") -->"
+  jq -r '.response // ""' "$raw"; } >"$out"
+
+echo "session: $sid"
+echo "report: $out"
+# || true：空分支上 git log 会报错、改动多时 head 会截断上游，这两种都不该把一次成功的运行判成失败。
+echo "commits:"; git --no-pager -C "$wt" log --oneline -15 || true
+echo "uncommitted:"; git --no-pager -C "$wt" status --short | head -20 || true
