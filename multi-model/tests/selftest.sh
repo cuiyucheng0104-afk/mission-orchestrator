@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 四个脚本的流程自检：用假的 agy 和 gh 顶替真程序，不花任何额度；codex-worker 只测拒绝路径，不调用 codex。
+# 四个脚本的流程自检：用假的 agy 和 gh 顶替真程序，不花任何额度；codex-worker 用假的 codex，不调用真程序。
 # 用法：bash multi-model/tests/selftest.sh      全部通过退出码 0
 # 依赖：bash、git、jq、tar、shasum、python3。只在 macOS 上跑过。
 set -u
@@ -53,10 +53,17 @@ run agy-goal "$S/wt" "$S/p.md" >/dev/null 2>&1; ok "git 钩子被加，退出码
 fake "echo '{\"status\":\"ERROR\",\"error\":\"额度用完\"}'; exit 2"
 run agy-goal "$S/wt" "$S/p.md" >/dev/null 2>"$S/err"; ok "agy 报错退出时，退出码 1 并打出原因" '[[ $? -eq 1 ]] && grep -q 额度用完 "$S/err"'
 
-echo "codex-worker（只测拒绝路径）"
+echo "codex-worker（假 codex）"
 run codex-worker "$S/repo" x >/dev/null 2>&1; ok "写模式拒绝主检出，退出码 65" '[[ $? -eq 65 ]]'
 run codex-worker "$S/src" x >/dev/null 2>&1;  ok "写模式拒绝非 git 目录，退出码 65" '[[ $? -eq 65 ]]'
 run codex-worker >/dev/null 2>&1;             ok "缺参数，退出码 64" '[[ $? -eq 64 ]]'
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && echo 有挡合并的问题 >"$2"; shift; done\n' >"$S/fb/codex"; chmod +x "$S/fb/codex"
+cw(){ PATH="$S/fb:$BIN:$PATH" CODEX_RUNS="$S/cx" "$@"; }; L="$S/cx/reviews.tsv"
+cw codex-worker --review "$S/g" x >/dev/null 2>&1; ok "第一轮审查放行" '[[ $? -eq 0 ]]'
+cw codex-worker --review "$S/g" x >/dev/null 2>&1; ok "第二轮放行，账本两行都记了目录和轮数" '[[ $? -eq 0 ]] && [[ "$(cut -f3 "$L" | tr "\n" " ")" == "1 2 " ]] && [[ "$(grep -c "/g	" "$L")" == 2 ]]'
+cw codex-worker --review "$S/g" x >/dev/null 2>"$S/err"; ok "同一天同一目录第三轮拒绝，退出码 75，提示摆给负责人，不记账" '[[ $? -eq 75 ]] && grep -q 摆给负责人 "$S/err" && [[ "$(wc -l <"$L" | tr -d " ")" == 2 ]]'
+cw codex-worker --review "$S/wt" x >/dev/null 2>&1; ok "换一个目录不受影响" '[[ $? -eq 0 ]]'
+CODEX_REVIEW_OWNER_OK=1 cw codex-worker --review "$S/g" x >/dev/null 2>&1; ok "负责人同意后可加审，账本注明" '[[ $? -eq 0 ]] && grep -q "	3	.*负责人同意加审" "$L"'
 
 echo "merge-gate（假的 gh，不联网）"
 printf '#!/bin/sh\npwd >"$PROBE/ghcwd"; echo "$*" >"$PROBE/ghargs"; cat "$PROBE/pr.json"\n' >"$S/fb/gh"; chmod +x "$S/fb/gh"; mkdir -p "$S/runs/codex" "$S/sub"

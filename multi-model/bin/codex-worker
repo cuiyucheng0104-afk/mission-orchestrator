@@ -4,6 +4,7 @@
 #   codex-worker <工作树> "任务"                       # 写：只能写工作树内文件
 #   codex-worker --resume <会话ID> <工作树> "追加"
 #   codex-worker --review <目录> "审查范围"            # 审：只读，任何目录都行，不改文件
+# 审查最多两轮：每次审查在 $CODEX_RUNS/reviews.tsv 记一行（日期、目录、第几轮、存档名）；同一天同一目录第三次直接拒绝，退出码 75。
 # 约定：写模式不联网、不装依赖、不提交、不推送（这些由总调度做）。
 # 输出：最终汇报写入 $CODEX_RUNS/<时间>.md；stdout 打印：会话ID、汇报路径、diff 统计。
 # 旗标以 Codex 官方文档为准（codex exec / codex exec resume），升级后请重新核对。
@@ -32,6 +33,14 @@ if [[ -z "$review" ]]; then
   gc="$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd)"
   if [[ "$gd" == "$gc" ]]; then
     echo "请先用 git worktree add 建独立工作树再派活（拒绝在主检出里写）" >&2; exit 65
+  fi
+fi
+
+if [[ -n "$review" ]]; then
+  rdir="$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null || echo "$wt")"; today="$(date +%Y%m%d)"; ledger="$CODEX_RUNS/reviews.tsv"
+  rounds="$({ awk -F'\t' -v d="$today" -v r="$rdir" '$1==d && $2==r' "$ledger" 2>/dev/null || true; } | wc -l | tr -d ' ')"   # 账本还没有时算 0 轮
+  if (( rounds >= 2 )) && [[ -z "${CODEX_REVIEW_OWNER_OK:-}" ]]; then
+    echo "今天 $rdir 已经审过 $rounds 轮，不再审第 $((rounds+1)) 轮。把剩下挡合并的问题摆给负责人，由他决定放行还是继续审；他明说继续审，才带 CODEX_REVIEW_OWNER_OK=1 重跑。" >&2; exit 75
   fi
 fi
 
@@ -70,6 +79,8 @@ else
   sid="$resume"
 fi
 
+# 审完才记账，codex 自己出错的那次不占轮数
+[[ -n "$review" ]] && printf '%s\t%s\t%s\t%s\t%s\n' "$today" "$rdir" "$((rounds+1))" "$(basename "$out")" "${CODEX_REVIEW_OWNER_OK:+负责人同意加审}" >>"$ledger"
 echo "session: ${sid:-未知}"
 echo "report: $out"
 if [[ -z "$review" ]]; then
