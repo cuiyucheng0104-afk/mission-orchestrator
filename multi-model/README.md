@@ -2,7 +2,7 @@
 
 一套让三家模型分工干活、互相检查的做法。你只做两件事：说需求、拍板。
 
-这里放的是在一台 Mac 上配好并实测过的全部东西：规则文件、四个命令、三份提示词、一个自检脚本。
+这里放的是在一台 Mac 上配好并实测过的全部东西：规则文件、五个命令、四份提示词、一个自检脚本。
 
 - 实测日期：2026-11-30
 - 实测版本：Claude Code、Antigravity CLI（`agy`）1.5.5、Codex CLI 0.171.0，macOS
@@ -25,13 +25,13 @@
 
 1. 你说需求。小事 Claude 直接做完。
 2. 大方案出两份：Claude 一份，Gemini 独立一份（只给它你的原话和必要背景，不给 Claude 的草稿）。Claude 核实后合成一份，写明采纳了谁的、没采纳的为什么。
-3. 你拍板。
+3. 你拍板。成块的功能动手前，Claude 先写一页验收标准（使用者能看到、能实测的结果），之后派活、审查、验收都只按这一页判。
 4. 前端和文案 Claude 做，文案和交互再请 Gemini 改一遍，Claude 对照实际功能核实后采纳。
 5. 成块的后端派给 Codex。Claude 先定接口和验收标准；Codex 写完，Claude 读全部改动、自己重跑测试。
-6. 合并前换个模型审。只有会算错钱、丢数据、越权、发错消息、让发布出事故的问题才挡合并，其他只算建议。最多两轮。
+6. 合并前换个模型审。只有会算错钱、丢数据、越权、发错消息、让发布出事故的问题才挡合并，其他只算建议。最多两轮。另起一个没看过实现过程的代理照验收页把成品实际用一遍，有一条没通过就不合并。
 7. 合并、上线、核实线上结果，向你汇报。
 
-## 四个命令
+## 五个命令
 
 都在 `bin/` 里。每次调用的回答存档在 `~/.agent-runs/`。
 
@@ -43,24 +43,31 @@
 | `agy-goal <工作树> <提示词文件>` | Gemini 照提示词改代码并提交 | 只能改独立工作树 |
 | `codex-worker <工作树> "任务"` | Codex 写后端模块 | 只能改独立工作树，不联网、不提交 |
 | `codex-worker --review <目录> "范围"` | GPT 审查 | 什么都不能改 |
+| `merge-gate` | 合并前的硬检查，接成 Claude Code 的钩子 | 只读；不合格就拦下这次合并 |
 
 `agy-goal` 和 `codex-worker` 都支持 `--resume <会话ID>` 接着做，并且拒绝在主检出里干活，必须先 `git worktree add`。
 
 ## 安装
 
-前提：已装好并各自登录过 Claude Code、`agy`、`codex`，另外要有 `git`、`jq`。
+前提：已装好并各自登录过 Claude Code、`agy`、`codex`，另外要有 `git`、`jq`、`python3`、`gh`。
 
 ```bash
-cp multi-model/bin/* ~/.local/bin/ && chmod +x ~/.local/bin/agy-ask ~/.local/bin/agy-goal ~/.local/bin/codex-worker
+cp multi-model/bin/* ~/.local/bin/ && chmod +x ~/.local/bin/agy-ask ~/.local/bin/agy-goal ~/.local/bin/codex-worker ~/.local/bin/merge-gate
 mkdir -p ~/.claude/prompts && cp multi-model/prompts/*.md ~/.claude/prompts/
 bash multi-model/tests/selftest.sh
 ```
+
+再做三件事：
+
+- 把 `WORKER-RULES.template.md` 追加到 `~/.codex/AGENTS.md` 和 `~/.gemini/GEMINI.md`，让 Codex 和 Gemini 也知道同一套规矩。
+- 在 `~/.claude/settings.json` 的 `hooks.PreToolUse` 里加一项 `{"matcher":"Bash","hooks":[{"type":"command","command":"<merge-gate 的绝对路径>"}]}`。之后 Claude 用 `gh pr merge` 合并代码增删 200 行以上的合并请求时，说明里必须有验收标准、实跑验收和审查存档三项，缺了就合并不了。你本人在终端合并不受影响。
+- 想每月自动复盘，就建一个每月 1 日的定时任务，让它照 `prompts/monthly-retro.md` 做。
 
 然后把 `CLAUDE.template.md` 的内容并进你的 `~/.claude/CLAUDE.md`。先看一遍再并：它比多数人的习惯放手得多，写的是"做完直接合并上线，不交回确认"，要先问的只有一张清单。
 
 `bin/` 里脚本默认的模型名（`gemini-4-neon-high`、`gpt-6.2-astra`、`gpt-6.2-sol`）是实测那天能用的。用 `agy models` 和 Codex 的文档核对你自己的，对不上就用环境变量 `AGY_MODEL`、`CODEX_MODEL` 改。
 
-## 三份提示词
+## 四份提示词
 
 在 `prompts/` 里，规则文件写明了什么时候用哪一份。
 
@@ -69,10 +76,11 @@ bash multi-model/tests/selftest.sh
 | `arch-entropy.md` | 给一个代码库做整体架构整理 | Gemini，经 `agy-goal` |
 | `ux-simplify.md` | 整体审查并修好使用体验 | Claude，Gemini 当顾问，GPT 审查 |
 | `motion-polish.md` | 整体打磨动效 | Claude，Gemini 当顾问，GPT 审查 |
+| `monthly-retro.md` | 每月复盘：返工、审查轮数、用量、被纠正次数 | Claude，只读 |
 
 ## 实测过什么
 
-- **自检脚本**：`tests/selftest.sh` 共 22 项，用假程序顶替真模型，不花额度。覆盖只读快照、不复制密钥文件、失败时的报错、拒绝主检出、git 配置被改时报警。
+- **自检脚本**：`tests/selftest.sh` 共 55 项，用假程序顶替真模型，不花额度。覆盖只读快照、不复制密钥文件、失败时的报错、拒绝主检出、git 配置被改时报警，以及合并检查的放行和拦下。
 - **真模型各跑通一次**：Gemini 出方案、改文案、swarm 审查、在工作树里改文件并提交、续跑；Codex 写文件、续跑、只读审查。
 - **沙箱**：Gemini 和 Codex 往许可范围外写文件都被系统拒绝。
 - **真实需求走到拍板**：拿一个小游戏项目清单里的"中途存档"试跑。Gemini 4 分钟出了方案，引用的行号抽查 5 处全部对得上，其中 4 处是 Claude 的方案没想到的。之后的实现没有继续做。
@@ -100,7 +108,7 @@ swarm 和单人模式的对比（同一个任务，审这三个脚本）：
 
 ## 已知的限制
 
-- **审查还没有接成合并前的硬性关卡。** 参考的那篇原文是在 CI 里强制审查，不通过就合并不了。这里的 `codex-worker --review` 要靠总调度自己记得叫。规则已经放手了，硬拦还没到位，这是最大的缺口。
+- **合并前的硬检查只在本机、只管 `gh pr merge`。** 参考的那篇原文是在 CI 里强制审查。这里的 `merge-gate` 是 Claude Code 的钩子：本地合并后直接推送、用接口合并、换一台机器，都不经过它。它查的是合并请求说明里有没有三项记录；审查结论只核对 `codex-worker --review` 出的存档，Gemini 的存档只查在不在；验收做得认不认真它查不了。
 - **`agy-goal` 让 Gemini 能写主仓库的 `.git`。** 它如果改了里面的配置或钩子，之后在沙箱外跑 git 就会执行其中的命令。脚本会在运行前后比对并报警，但这是事后发现，不是事前阻止。
 - **只读快照能被改回可写。** Gemini 改的只是副本，原目录不受影响。
 - **`agy-goal` 和 `codex-worker` 默认没有时间上限。**

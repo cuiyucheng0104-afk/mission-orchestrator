@@ -1,0 +1,158 @@
+#!/usr/bin/env -S python3 -I
+# merge-gate —— Claude Code 的 PreToolUse 钩子：拦住“成块改动没验收、没审查就 gh pr merge”。
+# 接法：~/.claude/settings.json 的 hooks.PreToolUse 里加 {"matcher":"Bash","hooks":[{"type":"command","command":"<本文件路径>"}]}
+# 判定：合并请求里代码文件的增删行数合计 >= MERGE_GATE_LINES（默认 200）才检查，检查三件事：
+#   1. 说明里有“验收标准”；2. 说明里有“实跑验收”；
+#   3. 说明里有“审查存档：<文件名>.md”（写了多条看最后一条），该文件在 $AGENT_RUNS（默认 ~/.agent-runs）下存在；
+#      codex-worker 的审查存档（*-review.md）第一行必须是“能合并”。
+# 只管 Claude 自己发出的 gh pr merge；负责人本人在终端合并不经过这里，这就是放行通道。
+# shortcut: 只认 gh pr merge，本地 git merge 后直推和 gh api 合并不拦；真出过漏网再补。
+# shortcut: 命令里的变量不展开（$n、cd "$WT"），认不出目标就拦下并提示写法；真嫌烦再做展开。
+import json, os, re, shlex, subprocess, sys
+from pathlib import Path
+
+CODE = {"ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "sh", "vue", "svelte", "css", "scss", "html",
+        "sql", "swift", "kt", "java", "c", "cc", "cpp", "h", "hpp", "glsl", "wgsl", "rb", "php"}
+VALUE_FLAGS = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email",
+               "--match-head-commit"}
+NOT_A_MERGE = {"-h", "--help", "--disable-auto"}
+START = {"do", "then", "else", "{", "rtk", "time", "exec", "command", "env", "xargs"}
+HEREDOC = re.compile(r"<<-?\s*\\?(['\"]?)([A-Za-z_][\w-]*)\1([^\n]*)\n.*?^[ \t]*\2[ \t]*$", re.S | re.M)
+HINT = "请一次合并一个，写成 gh pr merge <编号> --repo <owner/name>。"
+
+
+def is_op(tok):
+    return bool(tok) and all(c in "();|&<>" for c in tok)
+
+
+def is_code(path):
+    name = path.rsplit("/", 1)[-1]
+    if "." not in name:  # 没有扩展名的脚本、Makefile 算代码；LICENSE 这类全大写的不算
+        return not name.isupper()
+    return name.rsplit(".", 1)[-1].lower() in CODE
+
+
+def block(msg):
+    print("合并被 merge-gate 拦下：" + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def strip_comments(cmd):
+    """去掉引号外、词开头的 # 到行尾；引号里的和词中间的 #（PR#7、${x#*/}）原样保留。"""
+    out, quote, i = [], "", 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "\\" and quote != "'" and i + 1 < len(cmd):
+            out.append(cmd[i:i + 2]); i += 2; continue
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            while i < len(cmd) and cmd[i] != "\n":
+                i += 1
+            continue
+        out.append(c); i += 1
+    return "".join(out)
+
+
+def parse(cmd, base):
+    """返回每个真正执行的 gh pr merge 的 (目标, 仓库, 目录)；目标和仓库可以是 None。"""
+    cmd = HEREDOC.sub(r"\3", cmd)  # heredoc 正文是数据，不是命令
+    cmd = strip_comments(cmd).replace("\\\n", " ").replace("\n", " ; ")
+    cmd = re.sub(r"(?<![\w./-])\d+(?=[<>])", "", cmd)  # 2>&1 里的文件描述符，别当成编号
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""  # 注释已经自己去掉了；shlex 会把词中间的 # 也当注释，吞掉后面的命令
+        tok = list(lex)
+    except ValueError:  # 引号不配对：只认行首或运算符后面的
+        hit = re.search(r"(^|[;&|(]\s*)gh\s+pr\s+merge\b", cmd)
+        return [(None, None, base)] if hit else []
+    found, cwd = [], base
+    for i, t in enumerate(tok):
+        prev = tok[i - 1] if i else ";"
+        at_start = is_op(prev) or prev in START or re.match(r"\w+=", prev)
+        if t == "cd" and at_start:
+            arg = next((a for a in tok[i + 1:i + 4] if a not in ("-P", "-L", "--")), None)
+            if arg and not is_op(arg):
+                cwd = os.path.normpath(os.path.join(cwd or "", os.path.expanduser(arg)))
+        if t != "gh" or not at_start:
+            continue  # 只是文本里提到这几个词（写脚本、写说明），不是在执行
+        repo, skip, words = None, False, []  # words：去掉选项后的位置参数，应为 pr merge [目标]
+        j = i + 1
+        while j < len(tok) and not is_op(tok[j]):
+            a = tok[j]
+            nxt = tok[j + 1] if j + 1 < len(tok) else ""
+            if a in NOT_A_MERGE:
+                skip = True
+            if a in ("-R", "--repo") and nxt:
+                repo = nxt
+            elif a.startswith("--repo="):
+                repo = a.split("=", 1)[1]
+            if a in VALUE_FLAGS:
+                j += 2
+                continue
+            if not a.startswith("-"):
+                words.append(a)
+            j += 1
+        if words[:2] == ["pr", "merge"] and not skip:
+            found.append((words[2] if len(words) > 2 else None, repo, cwd))
+    return found
+
+
+def check(target, repo, cwd):
+    if target and re.search(r"[$`*]", target):
+        block("认不出要合并哪一个（%s）。%s" % (target, HINT))
+    args = ["gh", "pr", "view"] + ([target] if target else []) + (["--repo", repo] if repo else [])
+    args += ["--json", "number,body,files"]
+    try:
+        r = subprocess.run(args, cwd=cwd if cwd and os.path.isdir(cwd) else None, capture_output=True, text=True, timeout=30)
+        pr = json.loads(r.stdout)
+    except Exception:
+        block("查不到这个合并请求的内容。" + HINT)
+    lines = sum(f.get("additions", 0) + f.get("deletions", 0) for f in pr.get("files") or [] if is_code(f.get("path", "")))
+    try:
+        limit = int(os.environ.get("MERGE_GATE_LINES", "200"))
+    except ValueError:
+        limit = 200
+    if lines < limit:
+        return
+    body, miss = pr.get("body") or "", []
+    if "验收标准" not in body:
+        miss.append("说明里没有“验收标准”一节（动手前写的那一页）")
+    if "实跑验收" not in body:
+        miss.append("说明里没有“实跑验收”一节（没看过实现的代理照验收页实际用一遍的结果）")
+    names = re.findall(r"审查存档[:：]\s*`?(?:[\w.~/-]*/)?([\w.-]+\.md)", body)
+    runs = Path(os.environ.get("AGENT_RUNS", str(Path.home() / ".agent-runs")))
+    hit = next(iter(runs.glob("*/" + names[-1])), None) if names else None
+    if not hit:
+        miss.append("说明里没有“审查存档：<文件名>.md”，或这个文件不在 %s 下（先跑 codex-worker --review 或 agy-ask）" % runs)
+    elif hit.name.endswith("-review.md"):
+        first = next((l.strip() for l in hit.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()), "")
+        if not first.startswith("能合并"):
+            miss.append("审查存档 %s 的结论不是“能合并”（修完再审一轮；两轮没过就交负责人决定，由他本人合并）" % hit.name)
+    if miss:
+        block("#%s 改了 %d 行代码，算成块改动，还差：\n- %s\n补进合并请求说明后重试，不要绕过。" % (pr.get("number"), lines, "\n- ".join(miss)))
+
+
+def main():
+    try:
+        ev = json.load(sys.stdin)
+    except Exception:
+        return
+    cmd = (ev.get("tool_input") or {}).get("command") or ""
+    if ev.get("tool_name") != "Bash" or "merge" not in cmd:
+        return
+    try:
+        found = parse(cmd, ev.get("cwd"))
+    except Exception:  # 还没认出是不是合并就出错：放行，别误伤 git merge 之类不相干的命令
+        return
+    for target, repo, cwd in found:
+        try:
+            check(target, repo, cwd)
+        except Exception as e:  # 已经认出是合并，检查自己出错：宁可拦下
+            block("检查自身出错（%s: %s）。请把这条报给负责人。" % (type(e).__name__, e))
+
+
+main()

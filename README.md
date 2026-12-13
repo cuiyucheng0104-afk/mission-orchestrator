@@ -48,9 +48,9 @@ mission-orchestrator/
 └── multi-model/                         # 多模型协同：Claude 总调度 + Gemini 顾问 + GPT 执行与审查
     ├── README.md                        # 分工、流程、实测结果、已知限制
     ├── CLAUDE.template.md               # 规则文件模板（复制到 ~/.claude/CLAUDE.md 才生效）
-    ├── bin/                             # agy-ask / agy-goal / codex-worker
-    ├── prompts/                         # 架构整理、体验审查、动效打磨三份提示词
-    └── tests/selftest.sh                # 22 项流程自检，不花额度
+    ├── bin/                             # agy-ask / agy-goal / codex-worker / merge-gate
+    ├── prompts/                         # 架构整理、体验审查、动效打磨、每月复盘四份提示词
+    └── tests/selftest.sh                # 55 项流程自检，不花额度
 ```
 
 ## 多模型协同（2026-11-30 新增）
